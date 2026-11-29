@@ -1163,6 +1163,17 @@ body.resizing-classification { cursor:col-resize; user-select:none; }
   background: transparent;
 }
 .feed-status #source-failures:hover { text-decoration: underline; }
+@media (max-width: 900px) {
+  .feed-header, .feed-header .topbar {
+    position: sticky;
+    top: 0;
+    z-index: 6;
+  }
+}
+@media (max-width: 760px) {
+  /* Let the separate status row scroll away while the list button stays visible. */
+  .feed-header { display: contents; }
+}
 @media (min-width: 761px) {
   .feed-header {
     display: flex;
