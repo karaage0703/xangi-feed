@@ -311,7 +311,7 @@ class HTTPTests(unittest.TestCase):
                 self.assertIn(b'xangi-feed', response.read())
                 self.assertIn("script-src 'self'", response.headers['Content-Security-Policy'])
             with request('/entry') as response:
-                self.assertIn(b'http-equiv="refresh" content="0;url=./"', response.read())
+                self.assertIn(b'id="feed-initial-data"', response.read())
         finally:
             server.shutdown(); server.server_close(); worker.join(); server.collector.close()
 

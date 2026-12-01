@@ -7,6 +7,7 @@ import time
 import unicodedata
 from collections import deque
 from contextlib import contextmanager
+from functools import lru_cache
 from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
@@ -127,10 +128,22 @@ class Store:
                 result TEXT, created REAL NOT NULL);
         """)
         self.db.execute("CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT)")
+        # Recovery on restart normally has no work. Index only interrupted jobs
+        # so an empty recovery does not scan every article or analysis.
+        self.db.execute("""CREATE INDEX IF NOT EXISTS items_recovery ON items(id)
+                         WHERE fetch_state='fetching' OR discussion_state IN ('creating','sending')""")
+        self.db.execute("CREATE INDEX IF NOT EXISTS analyses_processing ON analyses(item_id) WHERE status='processing'")
         self.db.execute("UPDATE items SET fetch_state='error',fetch_error='本文取得中に再起動しました。本文を再取得してください。' WHERE fetch_state='fetching'")
         self.db.execute('CREATE TABLE IF NOT EXISTS save_requests (id TEXT PRIMARY KEY, item_id TEXT NOT NULL REFERENCES items(id), payload TEXT NOT NULL, created REAL NOT NULL)')
         self.db.execute('CREATE INDEX IF NOT EXISTS save_requests_item ON save_requests(item_id, created)')
+        self.db.execute('CREATE INDEX IF NOT EXISTS item_sources_by_source ON item_sources(source_id, item_id)')
         self.db.execute('CREATE INDEX IF NOT EXISTS items_rated ON items(rating) WHERE rating != 0')
+        self.db.execute('CREATE INDEX IF NOT EXISTS items_saved ON items(id) WHERE saved != 0')
+        self.db.execute('CREATE INDEX IF NOT EXISTS items_manual ON items(id) WHERE manually_added != 0')
+        self.db.execute("CREATE INDEX IF NOT EXISTS items_discussed ON items(id) WHERE session_id != ''")
+        self.db.execute('CREATE INDEX IF NOT EXISTS items_updated_order ON items(COALESCE(updated, published, fetched, 0) DESC, fetched DESC, id DESC)')
+        self.db.execute('''CREATE INDEX IF NOT EXISTS items_preference_inputs ON items(
+            topics, rating, reason, read, skipped, COALESCE(updated, published, fetched, 0) DESC, fetched DESC, id DESC)''')
         for pending in self.db.execute('SELECT id,payload FROM save_requests').fetchall():
             state = json.loads(pending['payload'])
             if state.get('status') in {'creating', 'sending'}:
@@ -839,27 +852,120 @@ class Store:
                 'id IN (SELECT x.item_id FROM item_sources x JOIN sources s ON s.id=x.source_id '
                 'WHERE CAST(s.id AS TEXT) = ?)'
             )
-        item_where = ' WHERE ' + ' AND '.join(filters) if filters else ''
+        settings = view['recommendations'] if view else self.settings() if apply_recommendation else RECOMMENDATION_DEFAULTS
+        now = time.time()
+        date_sql = 'COALESCE(updated, published, fetched, 0)'
+        selected_kinds = {kind} | set(kinds) if kind else set(kinds)
+        if selected_kinds:
+            filters.append(ids_clause('kind', selected_kinds))
+        args_for_items = args + source_args + tuple(selected_kinds)
+        if tab == 'recommended':
+            if settings['recommendation_days']:
+                filters.append(date_sql + ' >= ?')
+                args_for_items += (now - settings['recommendation_days'] * 86400,)
+            if settings['recommendation_hide_bad']:
+                filters.append('rating != -1')
+        minimum = settings['recommendation_min_preference'] if tab == 'recommended' else None
+        maximum = conditions['max_preference'] if conditions else None
+        need_preference = minimum is not None or maximum is not None or sort == 'preference'
+        need_topics = bool(selected_topics) or need_preference or sort == 'recommended'
+        def matches_preference(preference):
+            score = preference['preference_score']
+            known = preference['preference_known']
+            return ((minimum is None or known and score >= minimum)
+                    and (maximum is None or known and score <= maximum))
+
         need_tags = bool(q or selected_tags)
+        noted = conditions['noted'] if conditions else 'yes' if tab == 'notes' else 'any'
+        excluded = set(exclude_ids)
+        order_sql = {
+            'updated': f'{date_sql} DESC, fetched DESC, id DESC',
+            'published': f'COALESCE(published, fetched, 0) DESC, {date_sql} DESC, fetched DESC, id DESC',
+            'manual_added_at': 'COALESCE(manual_added_at, fetched) DESC, id DESC',
+            'read_at': f'read_at IS NULL, read_at DESC, {date_sql} DESC, fetched DESC, id DESC',
+        }
+        # Limit SQLite's candidate query before fetching wide article rows.
+        sql_page = (not source_ids_only and sort in order_sql
+                    and (only_ids is None or not need_topics)
+                    and not need_tags and noted == 'any'
+                    and 0 <= offset < 2**63 and 0 <= limit < 2**63
+                    and all(isinstance(item_id, str) for item_id in excluded)
+                    and len(args_for_items) + len(excluded) + 2 <= 999)
+        result = []
         with self.lock:
-            cursor = self.db.execute('SELECT * FROM items' + item_where, args + source_args)
-            columns = [column[0] for column in cursor.description]
-            rows = cursor.fetchall()
-            discoveries = {r['item_id']: r['payload'] for r in self.db.execute(
-                'SELECT item_id,payload FROM discovered_items' + related_where, args)}
+            profile = self._preference_topics() if preference_topics is None else preference_topics
+            weights = {t["name"]: t["weight"] for t in profile}
+            item_source = ' FROM items'
+            if sql_page and need_topics:
+                # Evaluate each stored combination once and let SQLite count and page the matches.
+                budget = (999 - len(args_for_items) - len(excluded) - 2) // 3
+                combinations = self.db.execute(
+                    'SELECT DISTINCT topics,rating,reason FROM items INDEXED BY items_preference_inputs LIMIT ?',
+                    (budget + 1,),
+                ).fetchall()
+                sql_page = len(combinations) <= budget
+                if sql_page:
+                    eligible = []
+                    for raw_topics, rating, reason in combinations:
+                        decoded = json.loads(raw_topics)
+                        if selected_topics and not selected_topics.intersection(decoded):
+                            continue
+                        preference = self.preference({'topics': decoded, 'rating': rating, 'reason': reason}, weights)
+                        if matches_preference(preference):
+                            eligible.append((raw_topics, rating, reason))
+                    if not eligible:
+                        return {'items': [], 'total': 0}
+                    values = ','.join('(?,?,?)' for _ in eligible)
+                    item_source = (f' FROM (VALUES {values}) AS eligible CROSS JOIN items INDEXED BY items_preference_inputs'
+                                   ' ON topics = eligible.column1 AND rating = eligible.column2 AND reason = eligible.column3')
+                    args_for_items = tuple(value for combination in eligible for value in combination) + args_for_items
+            if sql_page and excluded:
+                filters.append('NOT ' + ids_clause('id', excluded))
+                args_for_items += tuple(excluded)
+            if sql_page and not need_topics:
+                # Seek sparse views by membership before sorting. The date index
+                # could otherwise scan the whole feed trying to fill one page.
+                for condition, index in (('saved != 0', 'items_saved'),
+                                         ('manually_added != 0', 'items_manual'),
+                                         ("session_id != ''", 'items_discussed')):
+                    if condition in filters:
+                        item_source += ' INDEXED BY ' + index
+                        break
+            item_where = ' WHERE ' + ' AND '.join(filters) if filters else ''
+            narrow_candidates = not sql_page and not q
+            if sql_page:
+                total = self.db.execute('SELECT COUNT(*)' + item_source + item_where, args_for_items).fetchone()[0]
+                page_ids = [row['id'] for row in self.db.execute(
+                    'SELECT id' + item_source + item_where + ' ORDER BY ' + order_sql[sort] + ' LIMIT ? OFFSET ?',
+                    args_for_items + (limit, offset),
+                )]
+                for start in range(0, len(page_ids), 500):
+                    ids = page_ids[start:start + 500]
+                    by_id = {row['id']: dict(row) for row in self.db.execute(
+                        'SELECT * FROM items WHERE ' + ids_clause('id', ids), ids)}
+                    result.extend(by_id[item_id] for item_id in ids)
+                rows = ()
+            else:
+                fields = '*'
+                if narrow_candidates:
+                    fields = 'id,updated,published,fetched,read_at,manual_added_at,kind,topics,rating,reason'
+                    if noted != 'any':
+                        fields += ',note'
+                cursor = self.db.execute('SELECT ' + fields + ' FROM items' + item_where, args_for_items)
+                columns = [column[0] for column in cursor.description]
+                rows = cursor.fetchall()
             analyses = {r['item_id']: dict(r) for r in self.db.execute(
                 'SELECT * FROM analyses' + related_where, args)} if q else {}
             item_tags = load_tags(related_where, args) if need_tags else {}
             source_where = ' WHERE ' + ids_clause('x.item_id', args) if only_ids is not None else ''
             sources = load_sources(source_where, args) if source_ids_only else {}
-        profile = self._preference_topics() if preference_topics is None else preference_topics
-        weights = {t["name"]: t["weight"] for t in profile}
-        settings = self.settings() if apply_recommendation else RECOMMENDATION_DEFAULTS
-        if view:
-            settings = view['recommendations']
+        decode_topics = lru_cache(maxsize=2048)(json.loads)
+
+        @lru_cache(maxsize=2048)
+        def candidate_preference(raw_topics, rating, reason):
+            return self.preference({'topics': decode_topics(raw_topics), 'rating': rating, 'reason': reason}, weights)
+
         freshness_weight, preference_weight = PRIORITIES[settings['recommendation_priority']]
-        now = time.time()
-        result = []
         matching_sources = set()
         def date_value(item, keys):
             return next((item[k] for k in keys if item[k] is not None), 0)
@@ -871,32 +977,18 @@ class Store:
                 if analysis['input_hash'] != self.content_hash(item):
                     return None
             return analysis
-        minimum = settings['recommendation_min_preference'] if tab == 'recommended' else None
-        maximum = conditions['max_preference'] if conditions else None
-        need_preference = minimum is not None or maximum is not None or sort == 'preference'
-        need_topics = bool(selected_topics) or need_preference or sort == 'recommended'
-
         def score(item):
             age = max(0, now - (item["published"] or item["fetched"])) / 3600
             preference = sum(max(-3, min(3, weights.get(t, 0))) for t in item["topics"])
             own_rating = item['rating'] if item['reason'] not in {'duplicate', 'summary'} else 0
             return freshness_weight / (1 + age / 48) + math.tanh(preference / 3) * preference_weight - (0.6 if own_rating == -1 else 0)
 
-        noted = conditions['noted'] if conditions else 'yes' if tab == 'notes' else 'any'
         for row in rows:
             item = dict(zip(columns, row))
-            item['muted'] = bool(item.pop('skipped'))
             if noted != 'any' and bool(item['note'].strip()) != (noted == 'yes'):
                 continue
             item['tags'] = item_tags.get(item['id'], [])
             if selected_tags and not selected_tags.intersection(item['tags']):
-                continue
-            if tab == 'recommended':
-                if settings['recommendation_days'] and date_value(item, ['updated', 'published', 'fetched']) < now - settings['recommendation_days'] * 86400:
-                    continue
-                if settings['recommendation_hide_bad'] and item['rating'] == -1:
-                    continue
-            if (kind or kinds) and item["kind"] not in ({kind} | set(kinds)):
                 continue
             # Search still includes current analysis results before pagination.
             if q:
@@ -905,16 +997,16 @@ class Store:
                 haystack = (item['title'] + ' ' + item['summary'] + ' ' + item['note'] + ' ' + ' '.join(item['tags']) + json.dumps(analysis_result, ensure_ascii=False)).casefold()
                 if not all(term in haystack for term in q.casefold().split()):
                     continue
+            raw_topics = item['topics']
             if need_topics:
-                item["topics"] = json.loads(item["topics"])
+                item["topics"] = decode_topics(raw_topics)
             if selected_topics and not selected_topics.intersection(item['topics']):
                 continue
             if need_preference:
-                item.update(self.preference(item, weights))
-            if minimum is not None and (not item['preference_known'] or item['preference_score'] < minimum):
-                continue
-            if maximum is not None and (not item['preference_known'] or item['preference_score'] > maximum):
-                continue
+                preference = candidate_preference(raw_topics, item['rating'], item['reason'])
+                if not matches_preference(preference):
+                    continue
+                item.update(preference)
             if source_ids_only:
                 matching_sources.update(source['id'] for source in sources.get(item['id'], ()))
                 continue
@@ -939,29 +1031,43 @@ class Store:
             elif sort == 'read_at':
                 return item['read_at'] is not None, item['read_at'] or 0, updated, item['fetched'], item['id']
             return primary, updated, item['fetched'], item['id']
-        result.sort(key=order, reverse=True)
-        if tab == 'recommended' and sort == 'recommended' and settings['recommendation_mix_types'] and not kind and not kinds and not source_filters:
-            # Balance categories before slicing: an arXiv batch must not occupy
-            # every visible row. New tab remains a strict chronological view.
-            groups = {k: deque() for k in ['tech', 'blog', 'podcast', 'paper', 'video', 'news', 'comic', 'rss']}
-            for item in result:
-                if item['kind'] not in groups:
-                    groups[item['kind']] = deque()
-                groups[item['kind']].append(item)
-            result = []
-            while any(groups.values()):
-                for group in groups.values():
-                    if group:
-                        result.append(group.popleft())
-        excluded = set(exclude_ids)
-        if excluded:
-            result = [item for item in result if item['id'] not in excluded]
-        page = result[offset:offset + limit]
+        if sql_page:
+            page = result
+        else:
+            result.sort(key=order, reverse=True)
+            if tab == 'recommended' and sort == 'recommended' and settings['recommendation_mix_types'] and not kind and not kinds and not source_filters:
+                # Balance categories before slicing: an arXiv batch must not occupy
+                # every visible row. New tab remains a strict chronological view.
+                groups = {k: deque() for k in ['tech', 'blog', 'podcast', 'paper', 'video', 'news', 'comic', 'rss']}
+                for item in result:
+                    if item['kind'] not in groups:
+                        groups[item['kind']] = deque()
+                    groups[item['kind']].append(item)
+                result = []
+                while any(groups.values()):
+                    for group in groups.values():
+                        if group:
+                            result.append(group.popleft())
+            if excluded:
+                result = [item for item in result if item['id'] not in excluded]
+            page = result[offset:offset + limit]
+            total = len(result)
         save_requests = {}
+        discoveries = {}
         with self.lock:
             for start in range(0, len(page), 500):
                 ids = [item['id'] for item in page[start:start + 500]]
+                if narrow_candidates:
+                    full_rows = {row['id']: dict(row) for row in self.db.execute(
+                        'SELECT * FROM items WHERE ' + ids_clause('id', ids), ids)}
+                    for index in range(start, start + len(ids)):
+                        candidate = page[index]
+                        full = full_rows[candidate['id']]
+                        full.update(candidate)
+                        page[index] = full
                 where = ' WHERE ' + ids_clause('item_id', ids)
+                discoveries.update((r['item_id'], r['payload']) for r in self.db.execute(
+                    'SELECT item_id,payload FROM discovered_items' + where, ids))
                 if not q:
                     analyses.update((r['item_id'], dict(r)) for r in self.db.execute('SELECT * FROM analyses' + where, ids))
                 save_requests.update((r['item_id'], r['payload']) for r in self.db.execute(
@@ -970,12 +1076,12 @@ class Store:
                     item_tags.update(load_tags(where, ids))
                 sources.update(load_sources(' WHERE ' + ids_clause('x.item_id', ids), ids))
         for item in page:
+            item['muted'] = bool(item.pop('skipped'))
             if not need_tags:
                 item['tags'] = item_tags.get(item['id'], [])
             item['sources'] = sources.get(item['id'], [])
-            if not need_topics:
-                item["topics"] = json.loads(item["topics"])
-            if not need_preference:
+            item["topics"] = json.loads(item["topics"]) if sql_page or not need_topics else list(item["topics"])
+            if sql_page or not need_preference:
                 item.update(self.preference(item, weights))
             if sort != 'recommended':
                 item["score"] = score(item)
@@ -987,7 +1093,7 @@ class Store:
                 item['analysis'] = item_analysis(item)
             payload = save_requests.get(item['id'])
             item['save_request'] = json.loads(payload) if payload is not None else None
-        return {"items": page, "total": len(result)}
+        return {"items": page, "total": total}
 
     def discussion(self, item_id, state, session_id=None, error=None, agent_id=None):
         with self.transaction() as db:

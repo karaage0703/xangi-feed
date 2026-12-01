@@ -5,7 +5,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from xangi_feed import store as store_module
-from xangi_feed.store import Store
+from xangi_feed.store import RECOMMENDATION_DEFAULTS, Store
 
 
 class StorePaginationPerformanceTests(unittest.TestCase):
@@ -63,6 +63,30 @@ class StorePaginationPerformanceTests(unittest.TestCase):
         for item in first['items'] + second['items']:
             self.assert_matches_detail(item)
 
+    def test_sql_page_preserves_ties_legacy_timestamps_and_exclusions(self):
+        with self.store.transaction() as db:
+            db.execute('UPDATE items SET published=NULL, updated=NULL, fetched=30')
+            db.execute('UPDATE items SET published=10, updated=50, read_at=60, manual_added_at=90 WHERE id=?',
+                       (self.ids[10],))
+            db.execute('UPDATE items SET published=50, read_at=0, manual_added_at=0 WHERE id=?',
+                       (self.ids[11],))
+        for sort in ('updated', 'published', 'read_at', 'manual_added_at'):
+            with self.subTest(sort=sort):
+                params = dict(tab='all', sort=sort, offset=1, limit=4, exclude_ids=[self.ids[10]])
+                queries = []
+                self.store.db.set_trace_callback(queries.append)
+                try:
+                    with patch.object(store_module.time, 'time', return_value=100):
+                        chronological = self.store.list_items(**params)
+                finally:
+                    self.store.db.set_trace_callback(None)
+                # Every title matches, so only the pagination strategy differs.
+                with patch.object(store_module.time, 'time', return_value=100):
+                    searched = self.store.list_items(q='Article', **params)
+                self.assertEqual(chronological, searched)
+                self.assertEqual(chronological['total'], 119)
+                self.assertTrue(any('SELECT id FROM items' in sql and 'LIMIT 4 OFFSET 1' in sql for sql in queries))
+
     def test_stale_and_missing_analysis_remain_none_without_search(self):
         with self.store.transaction() as db:
             db.execute('DELETE FROM analyses WHERE item_id=?', (self.ids[7],))
@@ -75,6 +99,39 @@ class StorePaginationPerformanceTests(unittest.TestCase):
         for item in result['items']:
             self.assertIsNone(item['analysis'])
             self.assert_matches_detail(item)
+
+    def test_preference_view_reads_full_rows_only_for_the_page(self):
+        self.store.react(self.ids[110], {'rating': 1})
+        self.store.react(self.ids[116], {'rating': -1, 'reason': 'summary'})
+        self.store.react(self.ids[112], {'rating': -1})
+        view = self.store.save_custom_filter({
+            'name': '好みあり',
+            'recommendations': {**RECOMMENDATION_DEFAULTS, 'recommendation_min_preference': 0},
+        })
+        with self.store.transaction() as db:
+            db.execute("UPDATE items SET content_text='長い記事本文' WHERE id=?", (self.ids[118],))
+        params = dict(custom_filter=view['id'], limit=3, exclude_ids=[self.ids[110]])
+        with patch.object(store_module.time, 'time', return_value=200):
+            expected = self.store.list_items(search_query='Article', **params)
+            queries = []
+            self.store.db.set_trace_callback(queries.append)
+            try:
+                result = self.store.list_items(**params)
+            finally:
+                self.store.db.set_trace_callback(None)
+        self.assertEqual(result, expected)
+        self.assertEqual(len(result['items']), 3)
+        self.assertEqual(result['items'][0]['content_text'], '長い記事本文')
+        self.assertTrue(any('AS eligible CROSS JOIN items' in sql for sql in queries))
+        full_row_queries = [sql for sql in queries if sql.startswith('SELECT * FROM items')]
+        self.assertEqual(len(full_row_queries), 1)
+        self.assertTrue(full_row_queries[0].startswith('SELECT * FROM items WHERE id IN ('))
+        for item in result['items']:
+            self.assertIn(item['id'], full_row_queries[0])
+        # A long pagination history can exhaust the SQLite parameter budget.
+        params['exclude_ids'] += [f'unknown-{n}' for n in range(995)]
+        with patch.object(store_module.time, 'time', return_value=200):
+            self.assertEqual(self.store.list_items(**params), expected)
 
     def test_mutations_are_visible_on_next_page_request(self):
         ident = self.ids[119]
