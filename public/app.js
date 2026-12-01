@@ -390,9 +390,9 @@ function moveCustomFilter(direction) {
 }
 $('#custom-filter-left').addEventListener('click', () => moveCustomFilter(-1));
 $('#custom-filter-right').addEventListener('click', () => moveCustomFilter(1));
-async function loadCustomFilters() {
+async function loadCustomFilters(initial = null) {
   try {
-    const result = await api('api/views');
+    const result = initial || await api('api/views');
     customFilters = result.filters;
     defaultCustomClassification = result.default_classification;
     customClassificationReady = true;
@@ -532,8 +532,7 @@ async function selectCustomFilter(selected, source = null) {
     if (changed) { $('#search').value = ''; $('#search-clear').hidden = true; }
     activeCustomFilter = selected; sidebarSource = source;
     await setViewTab('recommended', false, false);
-    if (item) applyCustomFilter(item);
-    else { $('#custom-filter-name').value = ''; await loadRecommendations(); }
+    if (!item) { $('#custom-filter-name').value = ''; await loadRecommendations(); }
     $('#custom-filter-message').textContent = ''; $('#recommendation-message').textContent = '';
     const loaded = await load();
     if (classificationMobile.matches && $('#classification-dialog').open) $('#classification-dialog').close();
@@ -615,13 +614,14 @@ function patchReaction(item, busy = pendingReactions.has(item.id)) {
 function applyPreferenceWeights(topics) {
   reactionWeights = topics;
   const weights = new Map(topics.map(row => [row.name, row.weight]));
+  const rows = new Map([...$('#feed').children].map(row => [row.dataset.id, row]));
   for (const visible of state.items) {
     const own = ['duplicate', 'summary'].includes(visible.reason) ? 0 : visible.rating;
     const score = visible.topics.reduce((sum, topic) => sum + Math.max(-3, Math.min(3, weights.get(topic) || 0)), own);
     const known = own !== 0 || visible.topics.some(topic => weights.has(topic));
     if (score === visible.preference_score && known === visible.preference_known) continue;
     visible.preference_score = score; visible.preference_known = known;
-    const row = [...$('#feed').children].find(row => row.dataset.id === visible.id);
+    const row = rows.get(visible.id);
     row?.querySelector('.preference-score')?.replaceWith(preferenceLabel(visible));
   }
 }
@@ -1499,7 +1499,7 @@ function showDiscoveryPanel() {
   $('#discovery-panel').hidden = !discovery;
 
 }
-async function load(more = false, preservePosition = false, retainCurrent = false) {
+async function load(more = false, preservePosition = false, retainCurrent = false, firstPage = null, limit = 50) {
   showDiscoveryPanel();
   saveClassification();
   if (more && state.loading) return;
@@ -1513,11 +1513,8 @@ async function load(more = false, preservePosition = false, retainCurrent = fals
   state.loading = true; $('#feed').setAttribute('aria-busy', 'true');
   $('#more').disabled = true;
   try {
-    if (isDiscoveryView() && !more) {
-      await loadDiscovery();
-      if (version !== loadVersion) return;
-    }
-    const params = new URLSearchParams({ tab: state.tab, source: $('#source').value, q: $('#saved-search').value, search: $('#search').value, sort: $('#sort').value, limit: 50, offset: 0 });
+    if (isDiscoveryView() && !more) void loadDiscovery();
+    const params = new URLSearchParams({ tab: state.tab, source: $('#source').value, q: $('#saved-search').value, search: $('#search').value, sort: $('#sort').value, limit, offset: 0 });
     if (more) for (const item of state.items) params.append('exclude_id', item.id);
     if (state.tab === 'all' && sidebarSource) {
       params.set('source', sidebarSource.id);
@@ -1530,12 +1527,19 @@ async function load(more = false, preservePosition = false, retainCurrent = fals
       for (const tag of state.selectedTags) params.append('tag', tag);
     }
     const revision = reactionRevision;
-    const result = await api('api/items?' + params);
+    const prefetched = firstPage && firstPage.view === currentView() && firstPage.revision === revision &&
+      params.get('custom_filter') === firstPage.view.id && params.get('sort') === firstPage.view.sort &&
+      !params.get('search') && !params.has('sidebar_source');
+    let result = prefetched ? await firstPage.result : null;
+    if (version !== loadVersion) return;
+    const usedFirstPage = Boolean(result);
+    result ||= await api('api/items?' + params);
     if (version === loadVersion && revision !== reactionRevision) {
       state.loading = false;
-      return load(more, preservePosition, retainCurrent);
+      return load(more, preservePosition, retainCurrent, null, limit);
     }
     if (version !== loadVersion) return;
+    if (usedFirstPage) firstPage.used = true;
     for (const item of result.items) {
       const pending = pendingReactions.get(item.id);
       if (pending) Object.assign(item, pending.optimistic);
@@ -1553,8 +1557,8 @@ async function load(more = false, preservePosition = false, retainCurrent = fals
     return true;
   } catch (e) { if (version === loadVersion) notice(e.message); } finally { if (version === loadVersion) { state.loading = false; $('#more').disabled = false; $('#feed').setAttribute('aria-busy', 'false'); } }
 }
-async function loadSources() {
-  state.sources = (await api('api/sources')).sources;
+async function loadSources(initial = null) {
+  state.sources = (initial || await api('api/sources')).sources;
   const failed = state.sources.filter(source => source.enabled && source.error).length;
   const failures = $('#source-failures');
   failures.textContent = failed ? `取得失敗 ${failed}件` : '';
@@ -1902,11 +1906,11 @@ async function poll() {
       const current = await loadDiscovery();
       if (current && current.updated !== previous) await load(false, true, true);
     }
-    const health = await api('api/health'); state.available = health.discussion_available;
-    if (showLinkPreviews !== health.show_link_previews) {
-      showLinkPreviews = health.show_link_previews;
-      if (state.items.length) render();
-    }
+    const health = await api('api/health');
+    const controlsChanged = state.available !== health.discussion_available || showLinkPreviews !== health.show_link_previews;
+    state.available = health.discussion_available;
+    showLinkPreviews = health.show_link_previews;
+    if (controlsChanged && state.items.length) render();
     const status = health.collector;
     $('#sync-status').textContent = status.running ? '配信元を取得中…' : status.last_finished ? `最終取得 ${date(status.last_finished)}` : '次の取得を待っています';
     $('#refresh').disabled = status.running;
@@ -2075,20 +2079,43 @@ $('#recommendation-form').addEventListener('submit', event => { event.preventDef
 $('#recommendation-retry').addEventListener('click', () => { if ($('#recommendation-fields').disabled) void loadRecommendations(); else saveRecommendations(); });
 
 (async () => {
+  const entry = $('#feed-entry');
+  if (entry && location.hash.startsWith('#url=')) return;
   try {
-    // Fetch settings early, but enable their controls only after restoring filters.
-    const recommendations = api('api/recommendations');
-    const [, , options] = await Promise.all([
-      poll(), loadSources(), api('api/filter-options'), recommendations.catch(() => {}),
+    void poll();
+    const embeddedData = entry ? JSON.parse($('#feed-initial-data').textContent) : null;
+    const initial = embeddedData || (entry ? await api('api/startup').catch(() => null) : null);
+    const views = loadCustomFilters(initial?.views).then(() => {
+      const view = currentView();
+      if (!view) return null;
+      // Stored views already carry the classification, sort and recommendation settings.
+      const params = new URLSearchParams({custom_filter: view.id, limit: 50});
+      const result = initial?.first || api('api/items?' + params).catch(() => null);
+      return {view, revision: reactionRevision, result};
+    });
+    const [, options, firstPage] = await Promise.all([
+      loadSources(initial?.sources), initial?.options || api('api/filter-options'), views,
     ]);
     await initClassification(options);
     classificationReady = true;
     restoreClassification();
-    await loadRecommendations(recommendations);
-    await loadCustomFilters();
     if (currentView()) applyCustomFilter(currentView());
+    else await loadRecommendations();
     renderCustomFilters();
-    await load();
+    const loaded = await load(false, false, false, firstPage);
+    if (loaded && firstPage?.used && embeddedData?.first?.items.length) {
+      void api('api/startup', {ids: embeddedData.first.items.map(item => item.id)}).catch(() => {});
+      const remaining = 50 - state.items.length;
+      if (remaining > 0 && state.items.length < state.total) {
+        const version = loadVersion;
+        $('#more').hidden = true;
+        requestAnimationFrame(() => setTimeout(async () => {
+          if (version !== loadVersion) return;
+          await load(true, true, false, null, remaining);
+          if (state.loading === false) updateResultCount();
+        }, 0));
+      }
+    }
   } catch (e) { notice(e.message); }
   setInterval(poll, 5000);
 })();
@@ -2117,10 +2144,13 @@ $('#article-form').addEventListener('submit', async event => {
 // Discovery has its own list; registered-feed filters never hide its candidates.
 let discoveryLoaded = false, discoverySaved = null, discoveryVersion = 0, discoveryTimer, discoveryComposing = false;
 let discoverySave = Promise.resolve(), discoveryRetryRefresh = false;
+let discoveryStatusRequest = 0;
 async function loadDiscovery() {
+  const request = ++discoveryStatusRequest, view = activeCustomFilter;
+  const isCurrent = () => request === discoveryStatusRequest && activeCustomFilter === view && isDiscoveryView();
   try {
     const result = await api('api/discovery');
-    if (!isDiscoveryView()) return;
+    if (!isCurrent()) return;
     const form = $('#discovery-form');
     if (!discoveryLoaded) {
       form.elements.discovery_enabled.checked = result.enabled;
@@ -2145,7 +2175,12 @@ async function loadDiscovery() {
     if (result.context?.message && !result.running) details.append(el('p', 'muted', result.context.message));
     state.discoveryUpdated = result.updated;
     return result;
-  } catch (error) { $('#discovery-message').hidden = false; $('#discovery-message').textContent = 'おすすめを読み込めませんでした。' + error.message; if (!discoveryLoaded) { $('#discovery-toggle').open = true; $('#discovery-retry').hidden = false; } }
+  } catch (error) {
+    if (!isCurrent()) return;
+    $('#discovery-message').hidden = false;
+    $('#discovery-message').textContent = 'おすすめを読み込めませんでした。' + error.message;
+    if (!discoveryLoaded) { $('#discovery-toggle').open = true; $('#discovery-retry').hidden = false; }
+  }
 }
 function discoveryValues() {
   const form = $('#discovery-form');

@@ -26,12 +26,36 @@ from .link_preview import LinkPreviews
 PUBLIC = Path(__file__).resolve().parent.parent / "public"
 # The host's /ui permits this fixed inline handoff and injects the service base.
 # Hash contents stay data; neither a URL nor an action is evaluated from them.
-ENTRY_SCRIPT = """(function(){var capture=location.hash.indexOf('#url=')===0;var target=new URL(capture?'capture':'./',document.baseURI);if(capture)target.hash=location.hash;location.replace(target.href);})()"""
-ENTRY_SCRIPT_HASH = base64.b64encode(hashlib.sha256(ENTRY_SCRIPT.encode()).digest()).decode()
-ENTRY_HTML = ('<!doctype html><html lang="ja"><head><meta charset="utf-8"><title>xangi-feed</title>'
-              '<script>' + ENTRY_SCRIPT + '</script></head><body><noscript>'
-              '<meta http-equiv="refresh" content="0;url=./"></noscript>'
-              '<a href="./">Open xangi-feed</a></body></html>')
+ENTRY_SCRIPT = """(function(){if(location.hash.indexOf('#url=')!==0)return;var target=new URL('capture',document.baseURI);target.hash=location.hash;location.replace(target.href);})()"""
+
+
+def asset_hash(source):
+    return base64.b64encode(hashlib.sha256(source.encode()).digest()).decode()
+
+
+ENTRY_SCRIPT_HASH = asset_hash(ENTRY_SCRIPT)
+
+
+def entry_document(initial=None):
+    """Inline trusted assets because the xangi UI proxy blocks external scripts and styles."""
+    html = (PUBLIC / 'index.html').read_text(encoding='utf-8')
+    style = (PUBLIC / 'style.css').read_text(encoding='utf-8')
+    app = (PUBLIC / 'app.js').read_text(encoding='utf-8')
+    settings = (PUBLIC / 'bookmarklet-settings.js').read_text(encoding='utf-8')
+    core = (PUBLIC / 'capture-core.js').read_text(encoding='utf-8')
+    bookmarklet = settings.replace("import {makeBookmarklet} from './capture-core.js';", core, 1)
+    if '</style' in style.lower() or any('</script' in code.lower() for code in (app, bookmarklet)):
+        raise ValueError('入口ページに埋め込めないアセットです')
+    # The host injects its service base first. Direct /entry uses the local root.
+    html = html.replace('<head>', '<head><base href="./">', 1)
+    html = html.replace('<link rel="stylesheet" href="style.css">', '<style>' + style + '</style>')
+    html = html.replace('<script src="app.js" defer></script>', '<script>' + ENTRY_SCRIPT + '</script>')
+    html = html.replace('<script type="module" src="bookmarklet-settings.js"></script>', '')
+    data = json.dumps(initial, ensure_ascii=False).replace('<', '\\u003c')
+    html = html.replace('</body>', '<script id="feed-initial-data" type="application/json">' + data +
+                        '</script><script id="feed-entry">' + app +
+                        '</script><script type="module">' + bookmarklet + '</script></body>')
+    return html.encode(), (ENTRY_SCRIPT_HASH, asset_hash(app), asset_hash(bookmarklet)), asset_hash(style)
 
 
 
@@ -65,15 +89,16 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *_args):
         pass
 
-    def send(self, status, data, content_type="application/json; charset=utf-8", script_hash=None):
+    def send(self, status, data, content_type="application/json; charset=utf-8", script_hashes=(), style_hash=None):
         raw = json.dumps(data, ensure_ascii=False).encode() if content_type.startswith("application/json") else data
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(raw)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
-        script_policy = "script-src 'self'" + (" 'sha256-" + script_hash + "'" if script_hash else "")
-        self.send_header("Content-Security-Policy", "default-src 'self'; " + script_policy + "; style-src 'self'; img-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'self'")
+        script_policy = "script-src 'self'" + ''.join(f" 'sha256-{value}'" for value in script_hashes)
+        style_policy = "style-src 'self'" + (f" 'sha256-{style_hash}'" if style_hash else '')
+        self.send_header("Content-Security-Policy", f"default-src 'self'; {script_policy}; {style_policy}; img-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'self'")
         self.end_headers()
         self.wfile.write(raw)
 
@@ -82,6 +107,22 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         self.handle_request(True)
+
+    def prepare_list(self, result, enqueue=True):
+        cached = self.server.previews.cached_for(result['items'])
+        for item in result['items']:
+            if item['id'] in cached:
+                item['link_preview'] = cached[item['id']]
+        if enqueue:
+            self.server.enricher.enqueue(result['items'][:50])
+        return result
+
+    def startup_data(self, enqueue=True, limit=50):
+        store = self.server.store
+        views = store.ensure_custom_views()
+        first = self.prepare_list(store.list_items(custom_filter=views[0]['id'], limit=limit), enqueue) if views else None
+        return {'views': {'filters': views}, 'first': first, 'sources': {'sources': store.sources()},
+                'options': {'topics': list(TOPICS), 'tags': store.tag_options()}}
 
     def handle_request(self, mutation):
         expected = "Bearer " + self.server.token
@@ -109,7 +150,16 @@ class Handler(BaseHTTPRequestHandler):
                 data = {}
             store = self.server.store
             if not mutation and path == "/entry":
-                self.send(200, ENTRY_HTML.encode(), "text/html; charset=utf-8", script_hash=ENTRY_SCRIPT_HASH)
+                try:
+                    initial = self.startup_data(enqueue=False, limit=10)
+                except (KeyError, ValueError, sqlite3.Error):
+                    initial = None
+                if initial and initial['first']:
+                    for item in initial['first']['items']:
+                        # The detail endpoint supplies the captured article body.
+                        item.pop('content_text', None)
+                html, script_hashes, style_hash = entry_document(initial)
+                self.send(200, html, "text/html; charset=utf-8", script_hashes, style_hash)
             elif not mutation and path in {"/", "/ui", "/app.js", "/style.css", "/capture", "/capture.js", "/capture-core.js", "/capture.css", "/bookmarklet-settings.js"}:
                 name = {"/": "index.html", "/ui": "index.html", "/capture": "capture.html"}.get(path, path[1:])
                 mime = {"index.html": "text/html; charset=utf-8", "app.js": "text/javascript; charset=utf-8", "style.css": "text/css; charset=utf-8", "capture.html": "text/html; charset=utf-8", "capture.js": "text/javascript; charset=utf-8", "capture-core.js": "text/javascript; charset=utf-8", "capture.css": "text/css; charset=utf-8", "bookmarklet-settings.js": "text/javascript; charset=utf-8"}[name]
@@ -130,16 +180,25 @@ class Handler(BaseHTTPRequestHandler):
                 if not 1 <= len(ids) <= 100 or any(not item_id or len(item_id) > 128 for item_id in ids):
                     raise ValueError('解説を取得する記事は1〜100件で指定してください')
                 self.send(200, {'analyses': store.current_analyses(ids)})
+            elif not mutation and path == '/api/startup':
+                self.send(200, self.startup_data())
+            elif mutation and path == '/api/startup':
+                ids = data.get('ids')
+                if set(data) != {'ids'} or not isinstance(ids, list) or not 1 <= len(ids) <= 50 or any(
+                    not isinstance(item_id, str) or not 1 <= len(item_id) <= 128 for item_id in ids
+                ):
+                    raise ValueError('初回表示の記事IDを1〜50件で指定してください')
+                with store.lock:
+                    placeholders = ','.join('?' for _ in ids)
+                    items = [dict(row) for row in store.db.execute(
+                        'SELECT id,title,summary,content_text,content_origin FROM items WHERE id IN (' + placeholders + ')', ids)]
+                self.send(200, {'queued': self.server.enricher.enqueue(items)})
             elif not mutation and path == "/api/items":
                 one = lambda key, default="": query.get(key, [default])[0]
                 limit = max(1, min(100, int(one("limit", "50"))))
                 offset = max(0, int(one("offset", "0")))
                 result = store.list_items(one("tab", "recommended"), one("kind"), one("q")[:200], one("source"), limit, offset, sort=one('sort') or None, topics=query.get('topic', []), tags=query.get('tag', []), kinds=query.get('kind', []), custom_filter=one('custom_filter'), search_query=one('search')[:200], exclude_ids=query.get('exclude_id', []), sidebar_source=one('sidebar_source'))
-                cached = self.server.previews.cached_for(result['items'])
-                for item in result['items']:
-                    if item['id'] in cached: item['link_preview'] = cached[item['id']]
-                self.server.enricher.enqueue(result['items'][:50])
-                self.send(200, result)
+                self.send(200, self.prepare_list(result))
             elif not mutation and path == '/api/views/source-ids':
                 view_id = query.get('id', [''])[0]
                 if not view_id:

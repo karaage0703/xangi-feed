@@ -16,10 +16,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from playwright.sync_api import expect, sync_playwright
 
 from xangi_feed.feeds import parse_feed
-from xangi_feed.server import ENTRY_HTML, Handler, Server
+from xangi_feed.server import entry_document, Handler, Server
 from xangi_feed.service import Collector, HostClient
 from xangi_feed.store import Store, RECOMMENDATION_DEFAULTS
-from test_notes import PARENT
 
 TOKEN = 'test-news-token-' * 3
 PREFIX = '/api/extensions/xangi-feed/service/'
@@ -65,11 +64,12 @@ class FixtureProxy(Handler):
             self.send(403, {'error': 'cross-origin extension requests are not allowed'})
             return
         if self.path == '/api/extensions/xangi-feed/ui':
-            body = ENTRY_HTML.replace('<head>', '<head><base href="./service/">').encode()
+            body = entry_document(self.startup_data(enqueue=False, limit=10))[0]
+            body = body.replace(b'<head>', b'<head><base href="./service/">', 1)
             self.send_response(200)
             self.send_header('Content-Type', 'text/html')
             self.send_header('Content-Length', str(len(body)))
-            self.send_header('Content-Security-Policy', "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'self'")
+            self.send_header('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; frame-src 'self'; base-uri 'self'; form-action 'self'; frame-ancestors 'self'")
             self.end_headers(); self.wfile.write(body)
             return
         if self.path.startswith('/chat/'):
@@ -130,7 +130,7 @@ def main():
                     page.on('dialog', lambda d: (dialogs.append(d.type), d.dismiss()))
                     page.context.route('https://example.org/**', lambda route: route.fulfill(status=200, content_type='text/html', body='<p>Original fixture</p>'))
                     page.goto(origin + '/api/extensions/xangi-feed/ui')
-                    page.wait_for_url('**' + PREFIX)
+                    page.wait_for_url('**/api/extensions/xangi-feed/ui')
                     row = page.locator(f'.news[data-id="{item_id}"]')
                     expect(row).to_be_visible()
                     expect(row.locator('.comment-label')).to_be_visible()

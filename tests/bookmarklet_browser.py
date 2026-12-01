@@ -22,7 +22,8 @@ def run(browser_type,width,output):
     checks=[];posts=[]
     with tempfile.TemporaryDirectory() as tmp:
         store=Store(Path(tmp)/'workspace/.xangi-feed/feed.db',seed=False)
-        host=Mock(configured=True);host.create.return_value='save-browser-session';host.agents.return_value=[]
+        host=Mock(configured=True, base_url='', agent_id='');host.create.return_value='save-browser-session';host.agents.return_value=[]
+        host.default_backend.return_value={}
         server=Server(store,TOKEN,host=host);server.RequestHandlerClass=FixtureProxy
         def start(item_id):store.article_fetch_state(item_id,'done');return store.item(item_id)
         server.articles.start=start
@@ -43,12 +44,12 @@ def run(browser_type,width,output):
                 route.abort();return
             route.continue_(headers=headers)
         context.route(origin+'/**',auth)
-        context.route('https://example.org/**',lambda route:route.fulfill(status=200,content_type='text/html; charset=utf-8',body='<title>'+html.escape(TITLE)+'</title><h1>Article</h1>'))
+        context.route('https://example.org/**',lambda route:route.fulfill(status=200,content_type='text/html; charset=utf-8',body='<meta charset="utf-8"><title>'+html.escape(TITLE)+'</title><h1>Article</h1>'))
         page=context.new_page()
         try:
             page.goto(base+'capture')
             code=page.locator('#code').input_value();assert code.startswith('javascript:')
-            page.goto(origin+'/api/extensions/xangi-feed/ui');page.wait_for_url(base)
+            page.goto(origin+'/api/extensions/xangi-feed/ui')
             page.locator('#settings-open').click();expect(page.locator('#settings')).to_be_visible()
             expect(page.locator('#settings-bookmarklet-code')).to_have_value(code)
             expect(page.locator('#settings-bookmarklet-copy')).to_be_visible()
