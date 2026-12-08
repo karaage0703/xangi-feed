@@ -109,10 +109,35 @@ def main():
                 dialog.locator('#detail-close').click()
                 page.locator('#reader-toggle').click()
                 expect(page.locator('#reader-toggle')).to_have_attribute('aria-pressed', 'false')
-                for width, display in [(1440, 'summary'), (390, 'summary'), (390, 'titles')]:
+                for width, display in [(1440, 'summary'), (1440, 'titles'), (360, 'summary'), (360, 'titles')]:
                     page.set_viewport_size({'width': width, 'height': 900})
                     page.locator('#list-display').select_option(display)
-                    detail_button = page.locator(f'.news[data-id="{older_id}"]').get_by_role('button', name='記事の詳細')
+                    row = page.locator(f'#feed .news[data-id="{older_id}"]')
+                    detail_button = row.get_by_role('button', name='記事の詳細')
+                    read = row.get_by_role('button', name='記事0を読了にする')
+                    unread = row.get_by_role('button', name='記事0を未読に戻す')
+                    good = row.get_by_role('button', name='記事0を好きと評価')
+                    bad = row.get_by_role('button', name='記事0を興味なしと評価')
+                    row.evaluate('(row) => window.compactRow = row')
+
+                    for control, updated_control, field, value in [
+                        (read, unread, 'read', 1),
+                        (unread, read, 'read', 0),
+                        (good, good, 'rating', 1),
+                        (bad, bad, 'rating', -1),
+                    ]:
+                        with page.expect_response(lambda response: '/react?' in response.url) as saved:
+                            control.click()
+                        assert saved.value.ok
+                        expect(updated_control).to_have_attribute('aria-pressed', str(bool(value)).lower())
+                        expect(updated_control).to_be_enabled()
+                        assert store.item(older_id)[field] == value
+                    expect(good).to_have_attribute('aria-pressed', 'false')
+                    expect(row.locator('.reason')).to_have_count(0)
+                    assert row.evaluate('(row) => row === window.compactRow')
+                    assert row.evaluate('(row) => row.scrollWidth <= row.clientWidth')
+                    expect(dialog).to_be_hidden()
+
                     hold(older_id)
                     detail_button.click()
                     expect(dialog).to_be_visible(timeout=1000)
@@ -124,8 +149,16 @@ def main():
                     release(older_id)
                     expect(dialog.locator('#article-note')).to_be_visible()
                     expect(dialog.locator('.detail-loading')).to_have_count(0)
+                    expect(dialog.locator('.reason select')).to_be_visible()
                     dialog.locator('#detail-close').click()
                     expect(detail_button).to_be_focused()
+                    with page.expect_response(lambda response: '/react?' in response.url) as saved:
+                        bad.focus()
+                        bad.press('Enter')
+                    assert saved.value.ok
+                    expect(bad).to_have_attribute('aria-pressed', 'false')
+                    expect(bad).to_be_focused()
+                    assert store.item(older_id)['rating'] == 0
 
                 hold(older_id)
                 detail_button.click()
@@ -150,7 +183,7 @@ def main():
                 assert not errors, errors
                 assert not store.item(older_id)['read'] and not store.item(newer_id)['read']
                 browser.close()
-                print('Passed: three-pane reader and desktop/mobile detail dialog, pending responses, focus, cancellation, retry')
+                print('Passed: three-pane reader, compact read/Good/Bad on desktop/mobile, detail dialog, pending responses, focus, cancellation, retry')
         finally:
             server.shutdown()
             server.server_close()
