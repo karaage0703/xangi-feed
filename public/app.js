@@ -595,14 +595,14 @@ function patchReaction(item, busy = pendingReactions.has(item.id)) {
   const detail = $('#detail').open && $('#detail').dataset.id === item.id ? $('#detail-body') : null;
   for (const scope of [row, detail].filter(Boolean)) {
     const oldMeta = scope.querySelector('.news-top'); if (oldMeta) oldMeta.replaceWith(meta(item));
-    const readLabel = item.kind === 'video' ? (item.read ? '未視聴に戻す' : '視聴済みにする') : (item.read ? '未読に戻す' : '読了にする');
     for (const control of scope.querySelectorAll('.read-control, .bookmark-control, .mute-control, .rating-control')) {
       control.disabled = busy;
       if (control.classList.contains('rating-control')) control.setAttribute('aria-pressed', item.rating === (control.classList.contains('bad') ? -1 : 1));
-      if (control.classList.contains('read-control')) { control.setAttribute('aria-pressed', !!item.read); control.title = item.title + 'を' + readLabel; control.setAttribute('aria-label', control.title); }
+      if (control.classList.contains('read-control')) { control.setAttribute('aria-pressed', !!item.read); control.title = readActionLabel(item); control.setAttribute('aria-label', control.title); }
       if (control.classList.contains('bookmark-control')) { control.setAttribute('aria-pressed', !!item.saved); control.title = item.saved ? 'ブックマーク済み' : 'ブックマーク'; control.setAttribute('aria-label', control.title); }
       if (control.classList.contains('mute-control')) control.setAttribute('aria-pressed', !!item.muted);
     }
+    if (scope.classList.contains('compact-news')) continue;
     let reason = scope.querySelector('.reason');
     if (item.rating === -1) {
       if (!reason) { reason = reasonControl(item); scope.append(reason); }
@@ -689,7 +689,7 @@ async function react(item, data) {
     patchReaction(state.items.find(current => current.id === item.id) || item, false); restoreReadingAnchor(anchor);
     if (stillCurrent() && document.activeElement === document.body) {
       const scope = $('#detail').open && $('#detail').dataset.id === item.id ? $('#detail-body') : [...$('#feed').children].find(row => row.dataset.id === item.id);
-      scope?.querySelector('rating' in data ? '.rating-control' + (data.rating === -1 ? '.bad' : ':not(.bad)') : 'read' in data ? '.read-control' : 'saved' in data ? '.bookmark-control' : 'reason' in data ? '.reason select' : '.mute-control')?.focus({preventScroll: true});
+      scope?.querySelector('rating' in data ? '.rating-control' + ((data.rating || previous.rating) === -1 ? '.bad' : ':not(.bad)') : 'read' in data ? '.read-control' : 'saved' in data ? '.bookmark-control' : 'reason' in data ? '.reason select' : '.mute-control')?.focus({preventScroll: true});
     }
   }
 }
@@ -925,15 +925,26 @@ function exportStatus(item) {
   if (pageUrl) box.append(document.createTextNode(' '), link('Notionで開く', pageUrl));
   return box;
 }
-function actions(item, inDetail = false) {
-  const group = el('div', 'actions compact-actions');
+function readActionLabel(item) {
+  const label = item.kind === 'video' ? (item.read ? '未視聴に戻す' : '視聴済みにする') : (item.read ? '未読に戻す' : '読了にする');
+  return `${item.title}を${label}`;
+}
+function feedbackControls(item) {
+  const read = iconButton(readActionLabel(item), () => react(item, { read: !item.read }), icon('read'), 'read-control');
   const good = iconButton(`${item.title}を好きと評価`, () => react(item, { rating: item.rating === 1 ? 0 : 1 }), ratingIcon(), 'rating-control');
   const bad = iconButton(`${item.title}を興味なしと評価`, () => react(item, { rating: item.rating === -1 ? 0 : -1, reason: '' }), ratingIcon(true), 'rating-control bad');
   good.title = 'Good · 好みに合う'; bad.title = 'Bad · 好みに合わない';
+  read.setAttribute('aria-pressed', !!item.read);
   good.setAttribute('aria-pressed', item.rating === 1); bad.setAttribute('aria-pressed', item.rating === -1);
+  const controls = [read, good, bad];
+  for (const control of controls) control.disabled = pendingReactions.has(item.id);
+  return controls;
+}
+function actions(item, inDetail = false) {
+  const group = el('div', 'actions compact-actions');
   const save = iconButton(item.saved ? 'ブックマーク済み' : 'ブックマーク', () => react(item, { saved: !item.saved }), icon('bookmark'), 'bookmark-control');
   save.setAttribute('aria-pressed', !!item.saved);
-  group.append(good, bad, save);
+  group.append(...feedbackControls(item), save);
   if (!inDetail) {
     group.append(iconButton(item.note?.trim() ? 'メモを編集' : 'メモを書く', () => openDetail(item, 'note'), icon('note'), 'note-control'), notionButton(item));
   }
@@ -941,10 +952,6 @@ function actions(item, inDetail = false) {
   const secondary = el('div', inDetail ? 'detail-actions' : 'action-menu');
   if (!inDetail) secondary.append(button('記事の詳細', () => showArticleDetail(item)), button('タグを編集', () => openDetail(item, 'tags')));
   secondary.append(button('リンクを共有・コピー', () => showArticleLinkOptions(item)));
-  const readLabel = item.kind === 'video' ? (item.read ? '未視聴に戻す' : '視聴済みにする') : (item.read ? '未読に戻す' : '読了にする');
-  const read = iconButton(`${item.title}を${readLabel}`, () => react(item, { read: !item.read }), icon('read'), 'read-control');
-  read.setAttribute('aria-pressed', !!item.read);
-  group.prepend(read);
   if (inDetail) {
     const analysis = item.analysis, running = analysis && ['pending', 'processing'].includes(analysis.status);
     const analyze = button(running ? '解説を準備中' : analysis?.status === 'done' ? 'AI解説を作り直す' : '日本語の解説を作る', async () => {
@@ -966,7 +973,7 @@ function actions(item, inDetail = false) {
     more.addEventListener('keydown', event => { if (event.key === 'Escape') { more.open = false; summary.focus(); } });
     more.addEventListener('toggle', () => { if (more.open) document.querySelectorAll('.more-actions[open]').forEach(other => { if (other !== more) other.open = false; }); });
   }
-  if (pendingReactions.has(item.id)) for (const control of group.querySelectorAll('.read-control, .bookmark-control, .mute-control, .rating-control')) control.disabled = true;
+  if (pendingReactions.has(item.id)) for (const control of group.querySelectorAll('.bookmark-control, .mute-control')) control.disabled = true;
   return group;
 }
 
@@ -1267,8 +1274,10 @@ function renderFeed() {
     const result = item.analysis?.result || null;
     const title = listTitleLink(item, result?.title_ja || item.title);
     if (display !== 'standard') {
+      const content = el('div', 'compact-news-content');
       const text = el('div', 'compact-news-text');
       text.append(title);
+      content.append(text);
       article.classList.add('compact-news');
       if (display === 'summary') {
         const summary = result?.summary_ja || item.summary;
@@ -1279,11 +1288,12 @@ function renderFeed() {
         text.append(source);
         article.classList.add('with-summary');
       }
-      article.append(text);
-      if (display === 'summary') article.append(linkCard(item, true));
-      const detail = iconButton('記事の詳細', () => showArticleDetail(item), icon('more'), 'compact-news-detail');
+      if (display === 'summary') content.append(linkCard(item, true));
+      const controls = el('div', 'compact-news-actions');
+      const detail = iconButton('記事の詳細', () => showArticleDetail(item), icon('more'));
       detail.setAttribute('aria-haspopup', 'dialog');
-      article.append(detail);
+      controls.append(...feedbackControls(item), detail);
+      article.append(content, controls);
       feed.append(article);
       continue;
     }

@@ -3,10 +3,8 @@
 RSS・ブログ・論文・Podcast・YouTubeをまとめて読み、気になる記事を[xangi](https://github.com/karaage0703/xangi)と話せるフィードリーダーです。
 
 <p>
-  <img src="docs/images/feed-desktop.png" width="640" alt="ドラッグで並べ替えられる保存一覧と、日本語の要点・AIコメントを表示したPC画面">
+  <img src="docs/images/xangi-feed-cover.png" width="640" alt="xangi-feedのカバー画像。青いRSSマークと、読了・評価ボタン付きの記事一覧のイラスト">
 </p>
-
-画面例には、架空の記事・配信元・AIコメントを使っています。
 
 ## できること
 

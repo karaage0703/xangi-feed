@@ -473,7 +473,7 @@ uv sync --frozen
 ./scripts/check
 ```
 
-READMEの画面例は、一時DBに架空の記事・配信元・AIコメントを入れて、実際の画面を撮影する。Chromiumが使える環境で次を実行すると`docs/images/`へPC・スマホのPNGを出力する。
+使い方ガイドの画面例は、一時DBに架空の記事・配信元・AIコメントを入れて、実際の画面を撮影する。Chromiumが使える環境で次を実行すると`docs/images/`へPC・スマホのPNGを出力する。
 
 ```sh
 uv run --with playwright python scripts/docs-screenshots.py
