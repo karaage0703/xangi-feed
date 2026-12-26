@@ -83,6 +83,41 @@ class FeedTests(unittest.TestCase):
 
 
 class StoreTests(unittest.TestCase):
+    def test_rss_limit_settings(self):
+        self.assertEqual(self.store.settings()['rss_limit_mib'], 128)
+        for invalid in (True, 0, 129, 1.5, '8', None):
+            with self.assertRaises(ValueError):
+                self.store.save_settings({'rss_limit_mib': invalid})
+        self.store.save_settings({'rss_limit_mib': 1})
+        self.store.close()
+        self.store = Store(self.path, seed=False)
+        self.assertEqual(self.store.settings()['rss_limit_mib'], 1)
+
+    def test_large_podcast_limit_and_retry(self):
+        from io import BytesIO
+        from xangi_feed.feeds import MIB
+        source_id = self.store.add_source('Podcast', 'http://example.org/podcast', 'podcast')
+        self.store.enable_source(self.source['id'], False)
+        collector = Collector(self.store)
+        self.addCleanup(collector.close)
+        with patch('xangi_feed.feeds.public_address', return_value='1.1.1.1'), \
+                patch('socket.create_connection'), patch('http.client.HTTPConnection') as connection:
+            response = connection.return_value.getresponse.return_value
+            response.status = 200
+            def collect(size):
+                body = RSS.replace(b'/post?', b'/episode?')
+                response.read1 = BytesIO(body.ljust(size)).read1
+                self.assertTrue(collector.trigger())
+                collector.worker.join()
+                return self.store.source(source_id)['error']
+            self.assertIsNone(collect(8 * MIB + 1))
+            self.assertEqual(self.store.list_items()['total'], 2)
+            self.store.save_settings({'rss_limit_mib': 8})
+            self.assertEqual(collect(8 * MIB + 1), 'フィードが8MiBを超えています')
+            self.assertIsNone(collect(8 * MIB))
+            self.store.save_settings({'rss_limit_mib': 9})
+            self.assertIsNone(collect(8 * MIB + 1))
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.path = Path(self.tmp.name) / 'feed.sqlite3'

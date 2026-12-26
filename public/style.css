@@ -1107,11 +1107,18 @@ body.resizing-classification { cursor:col-resize; user-select:none; }
   font-size: var(--xangi-font-ui);
   overflow-wrap: anywhere;
 }
-.compact-news-source {
+.compact-news-meta {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
   margin: 2px 0 0;
-  color: var(--ink);
+  color: var(--muted);
   font-size: var(--xangi-font-caption);
   line-height: 1.45;
+}
+.compact-news-date { flex: none; white-space: nowrap; }
+.compact-news-source {
+  color: var(--ink);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;

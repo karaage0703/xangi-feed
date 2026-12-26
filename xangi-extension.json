@@ -2,8 +2,9 @@
   "schemaVersion": 2,
   "id": "xangi-feed",
   "displayName": "xangi-feed",
+  "icon": "assets/icon.svg",
   "description": "RSS・Podcast・論文・YouTubeの新着を読み、Good/Badで好みを育て、xangiで議論します。",
-  "version": "0.1.8",
+  "version": "0.1.9",
   "entrypoint": "scripts/xangi-extension",
   "runtime": {"kind": "managed-http"},
   "permissions": [
