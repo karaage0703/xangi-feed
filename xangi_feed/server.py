@@ -165,7 +165,7 @@ class Handler(BaseHTTPRequestHandler):
                 mime = {"index.html": "text/html; charset=utf-8", "app.js": "text/javascript; charset=utf-8", "style.css": "text/css; charset=utf-8", "capture.html": "text/html; charset=utf-8", "capture.js": "text/javascript; charset=utf-8", "capture-core.js": "text/javascript; charset=utf-8", "capture.css": "text/css; charset=utf-8", "bookmarklet-settings.js": "text/javascript; charset=utf-8"}[name]
                 self.send(200, (PUBLIC / name).read_bytes(), mime)
             elif not mutation and path == "/api/health":
-                self.send(200, {"id": "xangi-feed", "version": "0.1.0", "ready": True,
+                self.send(200, {"id": "xangi-feed", "version": "0.1.9", "ready": True,
                                 "show_link_previews": store.settings()["show_link_previews"],
                                 "capabilities": ["xangi-feed.manage"], "collector": self.server.collector.status(),
                                 "enrichment": self.server.enricher.status(),

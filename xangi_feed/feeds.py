@@ -3,6 +3,7 @@ import email.utils
 import html
 import http.client
 import ipaddress
+from io import BytesIO
 import re
 import socket
 import ssl
@@ -13,7 +14,9 @@ from datetime import datetime, timezone
 from html.parser import HTMLParser
 from urllib.parse import quote, urljoin, urlsplit, urlunsplit
 
-MAX_BYTES = 8 * 1024 * 1024
+MIB = 1024 * 1024
+MAX_BYTES = 8 * MIB
+RSS_LIMIT_MIB = 128
 TOPICS = {
     "AI・LLM": r"\b(?:ai|llm|gpt|claude|vllm|transformer|machine learning)\b|人工知能|機械学習|生成AI",
     "エージェント": r"\bagents?\b|エージェント|xangi",
@@ -72,15 +75,15 @@ def public_address(host, port):
     return ips[0]
 
 
-def fetch_feed(url):
-    return _retrieve(url, MAX_BYTES)
+def fetch_feed(url, maximum=MAX_BYTES, *, on_large=None):
+    return _retrieve(url, maximum, on_large=on_large)
 
 
 def download_file(url, target, maximum):
     return _retrieve(url, maximum, target)
 
 
-def _retrieve(url, maximum, target=None, timeout=15, deadline_seconds=300, head_only=False):
+def _retrieve(url, maximum, target=None, timeout=15, deadline_seconds=300, head_only=False, on_large=None):
     deadline = time.monotonic() + deadline_seconds
     for _ in range(4):
         if time.monotonic() >= deadline:
@@ -109,18 +112,22 @@ def _retrieve(url, maximum, target=None, timeout=15, deadline_seconds=300, head_
             if response.status != 200:
                 raise ValueError(f"HTTP {response.status}")
             if target is None:
-                chunks, total = [], 0
+                buffer, total = BytesIO(), 0
                 while True:
                     remaining = deadline-time.monotonic()
                     if remaining <= 0: raise TimeoutError('公開URL取得の制限時間を超えました')
                     sock.settimeout(min(timeout, remaining))
                     chunk = response.read1(min(65536, maximum-total+1))
-                    if not chunk: return b''.join(chunks)
+                    if not chunk: return buffer.getvalue()
                     total += len(chunk)
-                    if total > maximum: raise ValueError('フィードが8MiBを超えています')
-                    chunks.append(chunk)
+                    if total > maximum:
+                        raise ValueError(f'フィードが{maximum / MIB:g}MiBを超えています')
+                    if on_large and total > MAX_BYTES:
+                        on_large()
+                        on_large = None
+                    buffer.write(chunk)
                     if head_only:
-                        received = b''.join(chunks)
+                        received = buffer.getvalue()
                         end = re.search(br'</head\s*>', received, re.I)
                         if end:
                             return received[:end.end()]
@@ -160,9 +167,9 @@ def topics(text):
     return [name for name, pattern in TOPICS.items() if re.search(pattern, text, re.I)]
 
 
-def parse_feed(data, source_url):
+def parse_feed(data, source_url, maximum=MAX_BYTES):
     # Reject UTF-16/32 too: declaration byte matching must not be bypassable.
-    if len(data) > MAX_BYTES or b"\x00" in data:
+    if len(data) > maximum or b"\x00" in data:
         raise ValueError("サイズ超過または未対応のXML宣言です")
     # Declarations inside CDATA are text, not XML declarations (e.g. GitHub
     # posts showing an HTML template). Reject actual DTD/entity declarations.
@@ -171,6 +178,15 @@ def parse_feed(data, source_url):
     parser = xml.parsers.expat.ParserCreate()
     parser.StartDoctypeDeclHandler = reject_declaration
     parser.EntityDeclHandler = reject_declaration
+    # Bound tree allocation for large feeds with many tiny tags.
+    if len(data) > MAX_BYTES:
+        remaining = 1_000_000
+        def count_nodes(name, attrs):
+            nonlocal remaining
+            remaining -= 1 + len(attrs)
+            if remaining < 0:
+                raise ValueError('フィードのXML要素・属性が100万件を超えています')
+        parser.StartElementHandler = count_nodes
     parser.Parse(data, True)
     root = ET.fromstring(data)
     local = lambda tag: tag.rsplit("}", 1)[-1]

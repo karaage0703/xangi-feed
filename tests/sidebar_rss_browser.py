@@ -1,17 +1,21 @@
-"""Exercise RSS navigation and saved-view isolation with a local fixture."""
+"""Exercise source navigation and saved-view isolation with a local fixture."""
 import json
 import os
 import sys
 import tempfile
 import threading
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from playwright.sync_api import expect, sync_playwright
+from xangi_feed.adapters import ADAPTERS
 from xangi_feed.server import Server
 from xangi_feed.store import RECOMMENDATION_DEFAULTS, VIEW_DEFAULTS, Store
 
 
+@patch.dict(ADAPTERS, {'fixture': SimpleNamespace(NAME='テスト', URLS=['https://example.org/custom/'])})
 def main():
     output = Path(sys.argv[1])
     output.mkdir(parents=True, exist_ok=True)
@@ -33,6 +37,17 @@ def main():
                  'topics': [], 'published': None}
                 for n in range(1, size + 1)
             ])
+        custom = store.source(store.add_source('海外ニュース', 'https://example.org/custom/', 'news', 'fixture'))
+        store.ingest(custom, [{'url': 'https://example.org/custom', 'title': '海外ニュース 1',
+                               'summary': '検証用', 'topics': [], 'published': None}])
+        store.save_custom_filter({
+            'name': '全体', 'kinds': [], 'recommendations': dict(RECOMMENDATION_DEFAULTS),
+            'conditions': dict(VIEW_DEFAULTS),
+        })
+        news = store.save_custom_filter({
+            'name': 'ニュース', 'kinds': ['news'], 'recommendations': dict(RECOMMENDATION_DEFAULTS),
+            'conditions': dict(VIEW_DEFAULTS),
+        })
         read = next(item for item in store.list_items('all')['items'] if item['title'] == '工作ブログ 1')
         store.react(read['id'], {'read': True})
         view = store.save_custom_filter({
@@ -75,7 +90,10 @@ def main():
                     top = page.locator('#rss-sources')
                     expect(top).not_to_be_visible()
                     rss.press('Enter')
-                    expect(top.locator('button')).to_have_count(4)
+                    expect(rss).to_have_text('配信元')
+                    expect(top.locator('button')).to_have_text(
+                        ['科学ニュース', '海外ニュース', '工作ブログ', '実験ノート', '取得前のブログ']
+                    )
                     expect(top.get_by_text('取得前のブログ')).to_be_visible()
                     page.screenshot(path=str(output / f'{width}-all-rss.png'))
                     rss.click()
@@ -92,7 +110,7 @@ def main():
 
                     open_menu()
                     rss.click()
-                    toggle = page.get_by_role('button', name='未読のブログのRSS配信元')
+                    toggle = page.get_by_role('button', name='未読のブログの配信元')
                     toggle.press('Enter')
                     expect(toggle).to_have_attribute('aria-expanded', 'true')
                     nested = page.locator(f'#view-rss-{view["id"]}')
@@ -118,10 +136,24 @@ def main():
                     page.locator('#more').click()
                     wait_articles(53)
                     assert '実験ノート' in page.locator('#feed').inner_text()
+                    open_menu()
+                    all_toggle = page.get_by_role('button', name='全体の配信元', exact=True)
+                    all_toggle.click()
+                    all_menu = page.locator('#' + all_toggle.get_attribute('aria-controls'))
+                    expect(all_menu.get_by_role('button')).to_have_text(
+                        ['科学ニュース', '海外ニュース', '工作ブログ', '実験ノート']
+                    )
+                    all_toggle.click()
+                    page.get_by_role('button', name='ニュースの配信元', exact=True).click()
+                    news_menu = page.locator(f'#view-rss-{news["id"]}')
+                    expect(news_menu.get_by_role('button')).to_have_text(['科学ニュース', '海外ニュース'])
+                    news_menu.get_by_text('海外ニュース').click()
+                    wait_articles(1)
+                    expect(page.locator('#feed')).to_contain_text('海外ニュース 1')
                     assert store.custom_filter(view['id']) == view
                     assert not errors, errors
                     results.append({'width': width, 'all_source_articles': 53, 'nested_unread_articles': 52,
-                                    'category_articles': 53, 'saved_view_unchanged': True})
+                                    'custom_news_articles': 1, 'category_articles': 53, 'saved_view_unchanged': True})
                     context.close()
                 browser.close()
         finally:

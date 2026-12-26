@@ -52,6 +52,7 @@ base.pathname = base.pathname.replace(/\/?$/, '/'); base.search = ''; base.hash 
 if (embedded && window.self === window.top) $('#home').hidden = false;
 const kinds = { rss: '記事', tech: 'テック', blog: 'ブログ', news: 'ニュース', comic: '漫画', podcast: 'Podcast', paper: '論文', video: 'YouTube' };
 const dateFormatter = new Intl.DateTimeFormat('ja-JP', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+const publicationDateFormatter = new Intl.DateTimeFormat('ja-JP', { year: 'numeric', month: 'long', day: 'numeric' });
 const date = value => {
   if (value == null) return '公開日不明';
   const timestamp = new Date(value * 1000);
@@ -298,7 +299,6 @@ function renderCustomFilters() {
   const focused = document.activeElement;
   const currentFocus = focused?.dataset.customFilter;
   const focusedToggle = focused?.dataset.viewRssToggle;
-  const hasRssSources = state.sources.some(source => source.adapter === 'rss');
   const tabs = customFilters.map(item => {
     const tab = button(item.name, () => selectCustomFilter(item.id));
     tab.dataset.customFilter = item.id; tab.title = item.name;
@@ -325,7 +325,7 @@ function renderCustomFilters() {
     row.append(handle, tab);
     const group = el('div', 'view-group');
     group.append(row);
-    if (hasRssSources) {
+    if (state.sources.length) {
       const menu = viewRssMenus.get(item.id) || el('div', 'rss-links view-rss-links');
       if (!viewRssMenus.has(item.id)) {
         menu.id = 'view-rss-' + item.id;
@@ -334,7 +334,7 @@ function renderCustomFilters() {
       }
       const toggle = el('button', 'view-rss-toggle');
       toggle.type = 'button'; toggle.dataset.viewRssToggle = item.id;
-      toggle.setAttribute('aria-label', item.name + 'のRSS配信元');
+      toggle.setAttribute('aria-label', item.name + 'の配信元');
       toggle.setAttribute('aria-controls', menu.id);
       toggle.setAttribute('aria-expanded', String(!menu.hidden));
       toggle.addEventListener('click', () => {
@@ -1279,16 +1279,23 @@ function renderFeed() {
       text.append(title);
       content.append(text);
       article.classList.add('compact-news');
+      const metadata = el('p', 'compact-news-meta');
+      const published = new Date((item.published ?? NaN) * 1000);
+      const publicationDate = Number.isNaN(published.getTime())
+        ? '公開日不明'
+        : '公開 ' + publicationDateFormatter.format(published);
+      metadata.append(el('span', 'compact-news-date', publicationDate));
       if (display === 'summary') {
         const summary = result?.summary_ja || item.summary;
         if (summary) text.append(el('p', 'compact-news-summary', summary));
         const publisher = publisherLabel(item);
-        const source = el('p', 'compact-news-source', publisher);
+        const source = el('span', 'compact-news-source', publisher);
         source.title = publisher;
-        text.append(source);
+        metadata.append(source);
         article.classList.add('with-summary');
+        content.append(linkCard(item, true));
       }
-      if (display === 'summary') content.append(linkCard(item, true));
+      text.append(metadata);
       const controls = el('div', 'compact-news-actions');
       const detail = iconButton('記事の詳細', () => showArticleDetail(item), icon('more'));
       detail.setAttribute('aria-haspopup', 'dialog');
@@ -1581,7 +1588,7 @@ async function loadSources(initial = null) {
   }
 }
 function rssSources() {
-  return state.sources.filter(source => source.adapter === 'rss')
+  return [...state.sources]
     .sort((a, b) => a.name.localeCompare(b.name, 'ja'));
 }
 function renderRssLinks(menu, sources, viewId) {
@@ -1595,7 +1602,7 @@ function renderRssLinks(menu, sources, viewId) {
     });
     return control;
   });
-  menu.replaceChildren(...(links.length ? links : [el('p', 'muted', viewId ? '該当するRSS配信元はありません' : 'RSS配信元が登録されていません')]));
+  menu.replaceChildren(...(links.length ? links : [el('p', 'muted', viewId ? '該当する配信元はありません' : '配信元が登録されていません')]));
   updateRssSelection();
   if (focusedId) menu.querySelector(`[data-rss-source="${focusedId}"]`)?.focus({preventScroll: true});
 }
@@ -1819,6 +1826,8 @@ async function showSettings() {
   $('#save-message').textContent = settings.save_available ? '' : '保存AIへの接続が未設定です';
   $('#ios-link-settings').hidden = !isIOSStandalone();
   $('#ios-external-safari').checked = externalSafari;
+  $('#rss-limit-form').elements.rss_limit_mib.value = settings.rss_limit_mib;
+  $('#rss-limit-message').textContent = '';
   $('#preview-form').elements.show_link_previews.checked = settings.show_link_previews;
   $('#reading-form').elements.mark_read_on_open.checked = settings.mark_read_on_open;
   const form = $('#ai-form');
@@ -2034,6 +2043,16 @@ $('#preview-form').addEventListener('submit', async event => {
     showLinkPreviews = enabled; render();
     $('#preview-message').textContent = 'リンクカードの設定を保存しました。';
   } catch (e) { $('#preview-message').textContent = e.message; } finally { submit.disabled = false; }
+});
+$('#rss-limit-form').addEventListener('submit', async event => {
+  event.preventDefault();
+  const input = event.target.elements.rss_limit_mib, submit = event.target.querySelector('button');
+  const message = $('#rss-limit-message');
+  input.disabled = submit.disabled = true;
+  try {
+    const saved = await api('api/settings', {rss_limit_mib: input.valueAsNumber});
+    message.textContent = `取得上限を${saved.rss_limit_mib}MiBに保存しました。`;
+  } catch (e) { message.textContent = e.message; } finally { input.disabled = submit.disabled = false; }
 });
 $('#reading-form').addEventListener('submit', async event => {
   event.preventDefault(); const form = event.target, submit = form.querySelector('[type=submit]'); submit.disabled = true;

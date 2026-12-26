@@ -11,7 +11,7 @@ from functools import lru_cache
 from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
-from .feeds import web_url, topics, TOPICS
+from .feeds import web_url, topics, TOPICS, RSS_LIMIT_MIB
 from .adapters import validate as validate_adapter
 from .youtube import resolve as youtube_feed
 from .catalog import export as catalog_sources
@@ -543,7 +543,7 @@ class Store:
     def settings(self):
         with self.lock:
             row = self.db.execute("SELECT value FROM metadata WHERE key='settings'").fetchone()
-        defaults = {'show_link_previews': True, 'enabled': True, 'agent_id': '', 'automatic_limit': 30, 'timeout_seconds': 300, 'mark_read_on_open': True, 'save_skill_name': 'xangi-feed-save', 'save_agent_id': '', **DISCOVERY_DEFAULTS, **RECOMMENDATION_DEFAULTS}
+        defaults = {'rss_limit_mib': RSS_LIMIT_MIB, 'show_link_previews': True, 'enabled': True, 'agent_id': '', 'automatic_limit': 30, 'timeout_seconds': 300, 'mark_read_on_open': True, 'save_skill_name': 'xangi-feed-save', 'save_agent_id': '', **DISCOVERY_DEFAULTS, **RECOMMENDATION_DEFAULTS}
         stored = json.loads(row[0]) if row else {}
         settings = {key: stored.get(key, value) for key, value in defaults.items()}
         return settings
@@ -560,6 +560,8 @@ class Store:
         for key in ['discovery_enabled', 'discovery_use_personal_context']:
             if key in data and type(data[key]) is not bool:
                 raise ValueError(key + 'はbooleanです')
+        if 'rss_limit_mib' in data and (type(data['rss_limit_mib']) is not int or not 1 <= data['rss_limit_mib'] <= RSS_LIMIT_MIB):
+            raise ValueError(f'フィードの上限は1〜{RSS_LIMIT_MIB}MiBの整数にしてください')
         if 'discovery_interval_hours' in data and (type(data['discovery_interval_hours']) is not int or not 6 <= data['discovery_interval_hours'] <= 168):
             raise ValueError('探索間隔は6〜168時間です')
         if 'show_link_previews' in data and type(data['show_link_previews']) is not bool:

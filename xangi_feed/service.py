@@ -1,3 +1,4 @@
+from contextlib import ExitStack
 import json
 import hashlib
 import threading
@@ -8,7 +9,7 @@ import concurrent.futures
 import uuid
 from urllib.parse import quote, urlsplit
 
-from .feeds import fetch_feed, parse_feed
+from .feeds import MIB, fetch_feed, parse_feed
 from .adapters import parse_page
 from .youtube import fetch_entries as fetch_youtube
 
@@ -53,13 +54,24 @@ class Collector:
         try:
             if self.store.catalog_enabled:
                 self.store.sync_catalog()
+            maximum = self.store.settings()['rss_limit_mib'] * MIB
+            large_feed = threading.Lock()
+
             def fetch(source):
                 if self.stop.is_set():
                     return None
                 if source['kind'] == 'video':
                     return fetch_youtube(source['url'], self.fetcher)
-                data = self.fetcher(source['url'])
-                return parse_feed(data, source['url']) if source['adapter'] == 'rss' else parse_page(source['adapter'], data, source['url'])
+                url = source['url']
+                if source['adapter'] != 'rss':
+                    return parse_page(source['adapter'], self.fetcher(url), url)
+                # Keep small requests parallel. Hold the large feed slot through parsing.
+                with ExitStack() as stack:
+                    if self.fetcher is fetch_feed:
+                        data = fetch_feed(url, maximum, on_large=lambda: stack.enter_context(large_feed))
+                    else:
+                        data = self.fetcher(url)
+                    return parse_feed(data, url, maximum)
             sources = [s for s in self.store.sources() if s['enabled']]
             with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
                 jobs = {pool.submit(fetch, s): s for s in sources}
@@ -70,6 +82,8 @@ class Collector:
                         if entries is not None:
                             added += self.store.ingest(source, entries if source['kind'] == 'paper' else entries[:100])
                     except Exception as error:
+                        # Futures otherwise retain failed responses via traceback frames.
+                        error.__traceback__ = None
                         self.store.source_failed(source["id"], error)
         finally:
             with self.state_lock:
